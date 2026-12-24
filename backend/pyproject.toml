@@ -1,9 +1,9 @@
 [project]
 name = "storyverse"
 version = "0.1.0"
-description = "Add your description here"
+description = "Backend in python for StoryVerse"
 readme = "README.md"
-authors = [{ name = "Yagnik Patel", email = "coderisaddicted@gmail.com" }]
+authors = [{ name = "Darsh Ayde", email = "darshayde@gmail.com" }]
 requires-python = ">=3.14"
 dependencies = [
     "asyncpg>=0.32.0",
@@ -14,12 +14,12 @@ dependencies = [
 [tool.fastapi]
 entrypoint = "src.main:app"
 
-[tool.uv]
-package = false
-
 [build-system]
-requires = ["uv_build>=0.14.0,<0.15.0"]
-build-backend = "uv_build"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/backend"]
 
 [dependency-groups]
 dev = ["ty>=1.5.0"]
