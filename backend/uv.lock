@@ -1225,7 +1225,7 @@ wheels = [
 [[package]]
 name = "storyverse"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
     { name = "asyncpg" },
     { name = "fastapi", extra = ["standard"] },
