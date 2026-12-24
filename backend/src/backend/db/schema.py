@@ -144,6 +144,12 @@ class PublishStatus(StrEnum):
     FAILED = "failed"
 
 
+class TransitionFromPrev(StrEnum):
+    CUT = "cut"
+    CONTINUE = "continue"
+    SCENE_BREAK = "scene_break"
+
+
 def _str_enum(enum_cls: type[StrEnum], *, length: int = 32) -> Enum:
     """Create a portable VARCHAR-backed Enum using StrEnum values."""
     return Enum(
@@ -373,6 +379,14 @@ class Production(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         ForeignKey("productions.id", ondelete="SET NULL")
     )
 
+    style_bible: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    scene_anchors: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    music_url: Mapped[str | None] = mapped_column(
+        String(1024),
+        nullable=True,
+        default=None,
+    )
+
     story: Mapped[Story] = relationship(back_populates="productions")
     episode: Mapped[Episode | None] = relationship(back_populates="productions")
     character_links: Mapped[list[ProductionCharacter]] = relationship(
@@ -427,6 +441,13 @@ class StoryboardFrame(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     dialogue_text: Mapped[str | None] = mapped_column(Text)
     camera_notes: Mapped[str | None] = mapped_column(String(255))
     duration_seconds: Mapped[float] = mapped_column(Float, default=5.0, nullable=False)
+
+    scene_key: Mapped[str] = mapped_column(String(255))
+    shot_type: Mapped[str | None] = mapped_column(String(255))
+    transition_from_prev: Mapped[TransitionFromPrev] = mapped_column(
+        _str_enum(TransitionFromPrev), nullable=False
+    )
+    end_frame_url: Mapped[str | None] = mapped_column(String(1024))
 
     image_url: Mapped[str | None] = mapped_column(String(1024))
     clip_url: Mapped[str | None] = mapped_column(String(1024))
