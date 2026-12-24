@@ -1,0 +1,13 @@
+services:
+  postgres:
+    restart: always
+    image: postgres:19-trixie
+    environment:
+      - POSTGRES_PASSWORD=password
+    volumes:
+      - pgdata_storyverse:/var/lib/postgresql
+    ports:
+      - "5432:5432"
+
+volumes:
+  pgdata_storyverse:
