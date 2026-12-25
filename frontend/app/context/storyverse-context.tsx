@@ -28,6 +28,13 @@ import {
   type VisualStyle,
   type WeekDay,
 } from "~/data/seed";
+import {
+  deleteStory as deleteStoryApi,
+  getStory,
+  listEpisodesApi,
+  listStories,
+  mapBackendStoryToProject,
+} from "~/utils/api";
 
 const STORAGE_KEY = "storyverse.workspace.v1";
 
@@ -65,6 +72,10 @@ interface StoryVerseContextValue {
   toast: ToastMessage | null;
   dismissToast: () => void;
   notify: (text: string, tone?: "info" | "success") => void;
+  backendConnected: boolean | null;
+  syncFromBackend: () => Promise<void>;
+  upsertProject: (project: StoryProject, makeActive?: boolean) => void;
+  refreshBackendProject: (backendId: string) => Promise<StoryProject | null>;
   setActiveProjectId: (id: string) => void;
   createOrUpdateStory: (input: CreateStoryInput) => StoryProject;
   deleteProject: (id: string) => void;
@@ -333,6 +344,7 @@ export function StoryVerseProvider({ children }: { children: ReactNode }) {
   const [channels, setChannels] = useState<SocialChannel[]>(INITIAL_CHANNELS);
   const [schedule, setSchedule] = useState<ReleaseSchedule>(INITIAL_SCHEDULE);
   const [hydrated, setHydrated] = useState(false);
+  const [backendConnected, setBackendConnected] = useState<boolean | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const [templatePrefill, setTemplatePrefillState] = useState<{
     prompt: string;
@@ -400,6 +412,70 @@ export function StoryVerseProvider({ children }: { children: ReactNode }) {
 
   const dismissToast = useCallback(() => setToast(null), []);
 
+  const upsertProject = useCallback((project: StoryProject, makeActive = false) => {
+    setProjects((prev) => {
+      const idx = prev.findIndex(
+        (p) => p.id === project.id || (project.backendId && p.backendId === project.backendId),
+      );
+      if (idx === -1) {
+        return [project, ...prev];
+      }
+      const next = [...prev];
+      next[idx] = project;
+      return next;
+    });
+    if (makeActive) {
+      setActiveProjectIdState(project.id);
+    }
+  }, []);
+
+  const refreshBackendProject = useCallback(
+    async (backendId: string): Promise<StoryProject | null> => {
+      try {
+        const [story, episodes] = await Promise.all([
+          getStory(backendId),
+          listEpisodesApi(backendId),
+        ]);
+        const mapped = mapBackendStoryToProject(story, episodes);
+        upsertProject(mapped, false);
+        setBackendConnected(true);
+        return mapped;
+      } catch {
+        return null;
+      }
+    },
+    [upsertProject],
+  );
+
+  const syncFromBackend = useCallback(async () => {
+    try {
+      const list = await listStories(1, 50);
+      setBackendConnected(true);
+      const hydratedBackend = await Promise.all(
+        list.items.map(async (summary) => {
+          const [story, episodes] = await Promise.all([
+            getStory(summary.id),
+            listEpisodesApi(summary.id),
+          ]);
+          return mapBackendStoryToProject(story, episodes);
+        }),
+      );
+      if (hydratedBackend.length === 0) return;
+      setProjects((prev) => {
+        const backendIds = new Set(hydratedBackend.map((p) => p.backendId));
+        const localOnly = prev.filter((p) => !p.backendId && !backendIds.has(p.id));
+        return [...hydratedBackend, ...localOnly];
+      });
+    } catch {
+      setBackendConnected(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    void syncFromBackend();
+  }, [hydrated, syncFromBackend]);
+
   const activeProject = useMemo(() => {
     return projects.find((p) => p.id === activeProjectId) ?? projects[0];
   }, [projects, activeProjectId]);
@@ -422,6 +498,26 @@ export function StoryVerseProvider({ children }: { children: ReactNode }) {
 
   const deleteProject = useCallback(
     (id: string) => {
+      const target = projects.find((p) => p.id === id);
+      if (target?.backendId) {
+        void deleteStoryApi(target.backendId)
+          .then(() => {
+            setProjects((prev) => {
+              const next = prev.filter((p) => p.id !== id);
+              if (next.length === 0) return INITIAL_PROJECTS;
+              if (activeProjectId === id && next[0]) {
+                setActiveProjectIdState(next[0].id);
+              }
+              return next;
+            });
+            notify("Project removed", "info");
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : "Failed to delete project.";
+            notify(msg, "info");
+          });
+        return;
+      }
       setProjects((prev) => {
         if (prev.length <= 1) return prev;
         const next = prev.filter((p) => p.id !== id);
@@ -432,7 +528,7 @@ export function StoryVerseProvider({ children }: { children: ReactNode }) {
       });
       notify("Project removed", "info");
     },
-    [activeProjectId, notify],
+    [activeProjectId, notify, projects],
   );
 
   const updateOutline = useCallback(
@@ -693,6 +789,10 @@ export function StoryVerseProvider({ children }: { children: ReactNode }) {
     toast,
     dismissToast,
     notify,
+    backendConnected,
+    syncFromBackend,
+    upsertProject,
+    refreshBackendProject,
     setActiveProjectId,
     createOrUpdateStory,
     deleteProject,

@@ -11,6 +11,17 @@ import {
 } from "~/components/icons";
 import { Modal } from "~/components/modal";
 import { useStoryVerse } from "~/context/storyverse-context";
+import {
+  approveEpisodeApi,
+  approveOutlineApi,
+  generateAllEpisodesApi,
+  generateEpisodeDraftApi,
+  generateOutline,
+  mapFrontendScenesToBackend,
+  updateEpisodeApi,
+  updateOutlineApi,
+  validateEpisodeContinuityApi,
+} from "~/utils/api";
 import { exportScriptFile } from "~/utils/export";
 
 export function meta({}: Route.MetaArgs) {
@@ -54,6 +65,7 @@ export default function ScriptStudio() {
     projects,
     activeProject,
     setActiveProjectId,
+    refreshBackendProject,
     updateOutline,
     updateEpisode,
     addSceneToEpisode,
@@ -67,6 +79,10 @@ export default function ScriptStudio() {
   const [exportOpen, setExportOpen] = useState(false);
   const [appliedRefinements, setAppliedRefinements] = useState<string[]>([]);
   const [showSuggestionsModal, setShowSuggestionsModal] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  const isBackendProject = Boolean(activeProject.backendId);
 
   const safeEpIndex = Math.min(
     selectedEpIndex,
@@ -86,20 +102,154 @@ export default function ScriptStudio() {
     setSelectedEpIndex(idx);
     setSelectedSceneIndex(0);
     setActiveTool("continuity");
+    setActionError(null);
   };
 
-  const handleApproveScript = () => {
+  const runBackendAction = async (
+    label: string,
+    fn: (backendId: string) => Promise<void>,
+  ) => {
+    const backendId = activeProject.backendId;
+    if (!backendId) return;
+    setActionError(null);
+    setBusyAction(label);
+    try {
+      await fn(backendId);
+      await refreshBackendProject(backendId);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Request failed.";
+      setActionError(msg);
+      notify(msg, "info");
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRegenerateOutline = async () => {
+    await runBackendAction("outline", async (backendId) => {
+      await generateOutline(backendId);
+      notify("Regenerated story outline with Gemini AI");
+    });
+  };
+
+  const handleSaveOutline = async () => {
+    await runBackendAction("save-outline", async (backendId) => {
+      const mainPlots = activeProject.outline.mainPlot
+        .split(/\n{2,}/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await updateOutlineApi(backendId, {
+        synopsis: activeProject.outline.synopsis,
+        main_plots: mainPlots.length > 0 ? mainPlots : undefined,
+        sub_plots: activeProject.outline.subPlots.filter((s) => s.trim()),
+        character_arcs: activeProject.outline.characterArcs.filter(
+          (a) => a.name.trim() && a.arc.trim(),
+        ),
+      });
+      notify("Saved outline changes (re-approve before drafting scripts)");
+    });
+  };
+
+  const handleToggleOutlineApproval = async () => {
+    if (!isBackendProject) {
+      updateOutline(activeProject.id, {
+        approved: !activeProject.outline.approved,
+      });
+      notify(
+        activeProject.outline.approved
+          ? "Outline set back to review"
+          : "Story outline approved",
+      );
+      return;
+    }
+    const nextApproved = !activeProject.outline.approved;
+    await runBackendAction("approve-outline", async (backendId) => {
+      await approveOutlineApi(backendId, nextApproved);
+      notify(
+        nextApproved
+          ? "Story outline approved — ready to generate episode drafts"
+          : "Outline reopened for edits",
+      );
+    });
+  };
+
+  const handleGenerateEpisodeDraft = async (epNumber: number) => {
+    await runBackendAction(`gen-ep-${epNumber}`, async (backendId) => {
+      await generateEpisodeDraftApi(backendId, epNumber, {
+        include_follow_cta_suggestion: false,
+      });
+      setSelectedSceneIndex(0);
+      notify(`Generated Episode ${pad2(epNumber)} script draft`);
+    });
+  };
+
+  const handleGenerateAllDrafts = async () => {
+    await runBackendAction("gen-all", async (backendId) => {
+      const generated = await generateAllEpisodesApi(backendId, {
+        overwrite: false,
+        include_follow_cta_suggestion: false,
+      });
+      notify(
+        generated.length > 0
+          ? `Generated ${generated.length} episode draft(s) sequentially`
+          : "All episode drafts are already generated",
+      );
+    });
+  };
+
+  const handleSaveEpisodeToBackend = async () => {
+    if (!activeEpisode || !isBackendProject) return;
+    await runBackendAction("save-ep", async (backendId) => {
+      await updateEpisodeApi(backendId, activeEpisode.number, {
+        title: activeEpisode.title,
+        script_scenes: mapFrontendScenesToBackend(activeEpisode.scenes),
+        follow_cta: activeEpisode.followCtaEnabled
+          ? activeEpisode.followCtaText.trim() || null
+          : null,
+      });
+      notify(`Saved Episode ${pad2(activeEpisode.number)} changes`);
+    });
+  };
+
+  const handleValidateContinuity = async () => {
+    if (!activeEpisode || !isBackendProject) return;
+    await runBackendAction("validate-continuity", async (backendId) => {
+      const result = await validateEpisodeContinuityApi(
+        backendId,
+        activeEpisode.number,
+      );
+      notify(
+        result.valid
+          ? `Continuity passed for Episode ${pad2(activeEpisode.number)}`
+          : `Continuity issues found in Episode ${pad2(activeEpisode.number)}`,
+        result.valid ? "success" : "info",
+      );
+    });
+  };
+
+  const handleApproveScript = async () => {
     if (!activeEpisode) return;
-    const nextStatus = isApproved ? "draft" : "approved";
-    updateEpisode(activeProject.id, activeEpisode.id, (ep) => ({
-      ...ep,
-      status: nextStatus,
-    }));
-    notify(
-      nextStatus === "approved"
-        ? `Episode ${pad2(activeEpisode.number)} approved for production`
-        : `Episode ${pad2(activeEpisode.number)} reopened as draft`,
-    );
+    const nextApproved = !isApproved;
+    if (!isBackendProject) {
+      updateEpisode(activeProject.id, activeEpisode.id, (ep) => ({
+        ...ep,
+        status: nextApproved ? "approved" : "draft",
+      }));
+      notify(
+        nextApproved
+          ? `Episode ${pad2(activeEpisode.number)} approved for production`
+          : `Episode ${pad2(activeEpisode.number)} reopened as draft`,
+      );
+      return;
+    }
+    await runBackendAction("approve-ep", async (backendId) => {
+      await approveEpisodeApi(backendId, activeEpisode.number, nextApproved);
+      notify(
+        nextApproved
+          ? `Episode ${pad2(activeEpisode.number)} approved`
+          : `Episode ${pad2(activeEpisode.number)} reopened as draft`,
+      );
+    });
   };
 
   const handleAddScene = () => {
@@ -162,7 +312,12 @@ export default function ScriptStudio() {
     [],
   );
 
-  if (!activeEpisode || !activeScene) return null;
+  if (!activeEpisode) return null;
+
+  const prevEpisode = safeEpIndex > 0 ? activeProject.episodes[safeEpIndex - 1] : null;
+  const prevReady = !prevEpisode || prevEpisode.scenes.length > 0;
+  const canGenerateActiveEp =
+    isBackendProject && activeProject.outline.approved && prevReady;
 
   return (
     <div>
@@ -173,6 +328,12 @@ export default function ScriptStudio() {
         right={<span className="sv-step-pill">STEP 02 · SCRIPT</span>}
       />
 
+      {actionError && (
+        <div className="mb-4 rounded-xl border border-[#7f1d1d] bg-[#2a1215] px-4 py-3 text-[13px] text-[#fca5a5]">
+          {actionError}
+        </div>
+      )}
+
       {/* Top Toolbar */}
       <div className="sv-card px-5 py-3.5 mb-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-3 min-w-0">
@@ -182,6 +343,7 @@ export default function ScriptStudio() {
               setActiveProjectId(e.target.value);
               setSelectedEpIndex(0);
               setSelectedSceneIndex(0);
+              setActionError(null);
             }}
             aria-label="Select project"
             className="bg-transparent text-[12px] font-semibold tracking-[0.1em] uppercase text-[#e4e4ec] focus:outline-none cursor-pointer pr-1"
@@ -196,6 +358,11 @@ export default function ScriptStudio() {
           <span className="text-[12px] font-semibold tracking-[0.1em] uppercase text-[#d4d4dc]">
             EPISODE {pad2(activeEpisode.number)}
           </span>
+          {isBackendProject && (
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold tracking-[0.09em] uppercase border bg-[#1d182b] border-[#6d28d9]/60 text-[#c4b5fd]">
+              LIVE API
+            </span>
+          )}
           <span
             className={`px-2.5 py-0.5 rounded-full text-[10px] font-semibold tracking-[0.09em] uppercase border ${
               isApproved
@@ -203,24 +370,50 @@ export default function ScriptStudio() {
                 : "bg-[#23232c] border-[#3a3a46] text-[#b4b4c0]"
             }`}
           >
-            {isApproved ? "APPROVED" : "DRAFT · SAVED"}
+            {isApproved
+              ? "APPROVED"
+              : activeEpisode.scenes.length > 0
+                ? "DRAFT · SAVED"
+                : "NOT GENERATED"}
           </span>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          {isBackendProject && (
+            <button
+              type="button"
+              disabled={!activeProject.outline.approved || busyAction !== null}
+              onClick={() => void handleGenerateAllDrafts()}
+              className="sv-btn-secondary py-2 px-3.5 text-[12.5px] disabled:opacity-50"
+            >
+              <span>
+                {busyAction === "gen-all"
+                  ? "Generating drafts..."
+                  : "Generate all drafts"}
+              </span>
+            </button>
+          )}
           <button
             type="button"
+            disabled={activeEpisode.scenes.length === 0}
             onClick={() => setExportOpen(true)}
-            className="sv-btn-secondary py-2 px-4 text-[13px]"
+            className="sv-btn-secondary py-2 px-4 text-[13px] disabled:opacity-50"
           >
             <span>Export</span>
           </button>
           <button
             type="button"
-            onClick={handleApproveScript}
-            className="sv-btn-primary py-2 px-4 text-[13px]"
+            disabled={busyAction !== null || activeEpisode.scenes.length === 0}
+            onClick={() => void handleApproveScript()}
+            className="sv-btn-primary py-2 px-4 text-[13px] disabled:opacity-50"
           >
-            <span>{isApproved ? "Approved" : "Approve script"}</span>
+            <span>
+              {busyAction === "approve-ep"
+                ? "Saving..."
+                : isApproved
+                  ? "Approved"
+                  : "Approve script"}
+            </span>
             <IconCheck className="w-4 h-4" />
           </button>
         </div>
@@ -304,28 +497,44 @@ export default function ScriptStudio() {
                     Synopsis
                   </h2>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    updateOutline(activeProject.id, {
-                      approved: !activeProject.outline.approved,
-                    });
-                    notify(
+                <div className="flex flex-wrap items-center gap-2">
+                  {isBackendProject && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleRegenerateOutline()}
+                        className="sv-btn-secondary text-xs py-1.5 px-3 disabled:opacity-50"
+                      >
+                        {busyAction === "outline" ? "Generating..." : "Regenerate"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleSaveOutline()}
+                        className="sv-btn-secondary text-xs py-1.5 px-3 disabled:opacity-50"
+                      >
+                        {busyAction === "save-outline" ? "Saving..." : "Save"}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleToggleOutlineApproval()}
+                    className={
                       activeProject.outline.approved
-                        ? "Outline set back to review"
-                        : "Story outline approved",
-                    );
-                  }}
-                  className={
-                    activeProject.outline.approved
-                      ? "px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#10b981]/15 border border-[#34d399]/50 text-[#6ee7b7] cursor-pointer"
-                      : "sv-btn-primary text-xs py-2 px-3.5"
-                  }
-                >
-                  {activeProject.outline.approved
-                    ? "Outline approved ✓"
-                    : "Approve outline"}
-                </button>
+                        ? "px-3.5 py-1.5 rounded-lg text-xs font-medium bg-[#10b981]/15 border border-[#34d399]/50 text-[#6ee7b7] cursor-pointer disabled:opacity-50"
+                        : "sv-btn-primary text-xs py-2 px-3.5 disabled:opacity-50"
+                    }
+                  >
+                    {busyAction === "approve-outline"
+                      ? "Saving..."
+                      : activeProject.outline.approved
+                        ? "Outline approved ✓"
+                        : "Approve outline"}
+                  </button>
+                </div>
               </div>
               <textarea
                 value={activeProject.outline.synopsis}
@@ -428,7 +637,57 @@ export default function ScriptStudio() {
             </section>
           )}
 
-          {activeTool === "continuity" && (
+          {activeTool === "continuity" && !activeScene && (
+            <section className="sv-card p-8 text-center space-y-4">
+              <p className="sv-eyebrow text-[10.5px]">
+                EPISODE {pad2(activeEpisode.number)} · {activeEpisode.title}
+              </p>
+              <h2 className="font-editorial text-2xl text-white">
+                {activeProject.outline.approved
+                  ? `Ready to draft Episode ${pad2(activeEpisode.number)}`
+                  : "Approve the outline first"}
+              </h2>
+              <p className="text-[13.5px] text-[#a1a1aa] max-w-md mx-auto leading-relaxed">
+                {!activeProject.outline.approved
+                  ? "Review Synopsis, Main plot & subplots, and Character arcs, then click Approve outline to unlock script draft generation."
+                  : !prevReady && prevEpisode
+                    ? `Generate Episode ${pad2(prevEpisode.number)} first so continuity rolls cleanly into Episode ${pad2(activeEpisode.number)}.`
+                    : "Generate scenes, dialogue, and a rolling continuity state snapshot with Gemini AI."}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                {!activeProject.outline.approved ? (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleToggleOutlineApproval()}
+                    className="sv-btn-primary px-5 py-2.5 text-sm disabled:opacity-50"
+                  >
+                    Approve outline
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!canGenerateActiveEp || busyAction !== null}
+                    onClick={() => void handleGenerateEpisodeDraft(activeEpisode.number)}
+                    className="sv-btn-primary px-5 py-2.5 text-sm disabled:opacity-50"
+                  >
+                    {busyAction === `gen-ep-${activeEpisode.number}`
+                      ? "Generating draft..."
+                      : `Generate Episode ${pad2(activeEpisode.number)} draft`}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTool("synopsis")}
+                  className="sv-btn-secondary px-4 py-2.5 text-sm"
+                >
+                  Review outline
+                </button>
+              </div>
+            </section>
+          )}
+
+          {activeTool === "continuity" && activeScene && (
             <>
               {/* Scene selector chips when multiple scenes exist */}
               {activeEpisode.scenes.length > 1 && (
@@ -461,12 +720,33 @@ export default function ScriptStudio() {
                     <span className="text-[11px] font-mono text-[#71717a]">
                       {activeScene.durationEst}
                     </span>
+                    {isBackendProject && (
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleGenerateEpisodeDraft(activeEpisode.number)}
+                        className="text-[11.5px] font-medium text-[#93c5fd] hover:text-white cursor-pointer disabled:opacity-50"
+                      >
+                        {busyAction === `gen-ep-${activeEpisode.number}`
+                          ? "Regenerating..."
+                          : "Regenerate"}
+                      </button>
+                    )}
                     <button
                       type="button"
-                      onClick={() => setIsEditingScene((v) => !v)}
+                      onClick={() => {
+                        if (isEditingScene && isBackendProject) {
+                          void handleSaveEpisodeToBackend();
+                        }
+                        setIsEditingScene((v) => !v);
+                      }}
                       className="text-[11.5px] font-medium text-[#a78bfa] hover:text-white cursor-pointer"
                     >
-                      {isEditingScene ? "Done editing" : "Edit"}
+                      {isEditingScene
+                        ? isBackendProject
+                          ? "Save & done"
+                          : "Done editing"
+                        : "Edit"}
                     </button>
                   </div>
                 </div>
@@ -646,34 +926,84 @@ export default function ScriptStudio() {
                     </button>
                   </div>
                   {activeEpisode.followCtaEnabled && (
-                    <input
-                      value={activeEpisode.followCtaText}
-                      onChange={(e) =>
-                        updateEpisode(activeProject.id, activeEpisode.id, (ep) => ({
-                          ...ep,
-                          followCtaText: e.target.value,
-                        }))
-                      }
-                      className="mt-2.5 w-full rounded-lg bg-[#0d0d11] border border-[#2f2f3c] px-3 py-2 text-xs text-[#e4e4ec] focus:outline-none focus:border-[#8b5cf6]"
-                    />
+                    <div className="mt-2.5 flex gap-2">
+                      <input
+                        value={activeEpisode.followCtaText}
+                        onChange={(e) =>
+                          updateEpisode(activeProject.id, activeEpisode.id, (ep) => ({
+                            ...ep,
+                            followCtaText: e.target.value,
+                          }))
+                        }
+                        placeholder="Follow for the next episode!"
+                        className="flex-1 rounded-lg bg-[#0d0d11] border border-[#2f2f3c] px-3 py-2 text-xs text-[#e4e4ec] focus:outline-none focus:border-[#8b5cf6]"
+                      />
+                      {isBackendProject && (
+                        <button
+                          type="button"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleSaveEpisodeToBackend()}
+                          className="sv-btn-secondary text-xs px-3 py-1.5 disabled:opacity-50"
+                        >
+                          Save CTA
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </section>
 
               {/* Continuity Validation Card */}
-              <div className="rounded-xl border border-[#1f5e48] bg-[#10211b] px-4 py-3.5 flex items-start gap-3">
-                <IconCheckCircle className="w-4.5 h-4.5 text-[#34d399] shrink-0 mt-0.5" />
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold tracking-[0.09em] uppercase text-[#4ade80]">
-                    CONTINUITY VALIDATION · PASS · PREVIOUS ENDING CONNECTED
+              <div
+                className={`rounded-xl border px-4 py-3.5 flex items-start justify-between gap-3 ${
+                  activeEpisode.continuityPassed
+                    ? "border-[#1f5e48] bg-[#10211b]"
+                    : "border-[#92400e] bg-[#24180c]"
+                }`}
+              >
+                <div className="flex items-start gap-3 min-w-0">
+                  <IconCheckCircle
+                    className={`w-4.5 h-4.5 shrink-0 mt-0.5 ${
+                      activeEpisode.continuityPassed
+                        ? "text-[#34d399]"
+                        : "text-[#fbbf24]"
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div
+                      className={`text-[11px] font-semibold tracking-[0.09em] uppercase ${
+                        activeEpisode.continuityPassed
+                          ? "text-[#4ade80]"
+                          : "text-[#fbbf24]"
+                      }`}
+                    >
+                      CONTINUITY VALIDATION ·{" "}
+                      {activeEpisode.continuityPassed ? "PASS" : "NEEDS REVIEW"}
+                    </div>
+                    <p
+                      className={`text-[12.5px] mt-1 leading-relaxed ${
+                        activeEpisode.continuityPassed
+                          ? "text-[#b4e3cf]/85"
+                          : "text-[#fde68a]/85"
+                      }`}
+                    >
+                      {activeEpisode.continuityNote}
+                      {activeEpisode.followCtaEnabled
+                        ? " Follow CTA is isolated from story context."
+                        : ""}
+                    </p>
                   </div>
-                  <p className="text-[12.5px] text-[#b4e3cf]/85 mt-1 leading-relaxed">
-                    {activeEpisode.continuityNote}
-                    {activeEpisode.followCtaEnabled
-                      ? " Follow CTA is isolated from story context."
-                      : ""}
-                  </p>
                 </div>
+                {isBackendProject && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleValidateContinuity()}
+                    className="sv-btn-secondary text-[11px] py-1.5 px-3 shrink-0 disabled:opacity-50"
+                  >
+                    {busyAction === "validate-continuity" ? "Checking..." : "Re-check"}
+                  </button>
+                )}
               </div>
 
               <button

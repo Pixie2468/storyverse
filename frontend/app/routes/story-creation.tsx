@@ -16,6 +16,15 @@ import {
   type StoryFormat,
   type StoryLanguage,
 } from "~/data/seed";
+import {
+  createStory,
+  generateOutline,
+  generateStoryIdea,
+  listEpisodesApi,
+  enhancePrompt as enhancePromptApi,
+  mapBackendStoryToProject,
+  parseCustomDurationSeconds,
+} from "~/utils/api";
 
 export function meta({}: Route.MetaArgs) {
   return [
@@ -49,33 +58,10 @@ const NEXT_STEPS = [
   { num: "04", text: "Move into Script Studio" },
 ];
 
-function generateIdeaFromKeyword(keyword: string, genre: Genre): string {
-  const clean = keyword.trim() || "forgotten star";
-  const templates: Record<string, string> = {
-    Fantasy: `When an apprentice mapmaker uncovers a ${clean} hidden beneath the royal observatory, she must choose between guarding the kingdom's illusion or freeing a forgotten magic before the final eclipse.`,
-    "Sci-Fi": `A solitary orbital engineer intercepts a signal pulsing from a ${clean} that shouldn't exist, forcing her to decode its warning before automated thrusters erase the entire station.`,
-    Educational: `In a lively visual journey, a curious host turns the mystery of a ${clean} into an unforgettable everyday experiment that makes complex science click in under three minutes.`,
-    Mystery: `Every midnight a sealed note referencing a ${clean} appears on a harbor watchmaker's desk, pulling him into a quiet town conspiracy where everyone remembers the night differently.`,
-    Thriller: `Forty minutes after discovering a ${clean} inside a vanished journalist's locker, a junior editor realizes the countdown has already begun—and every exit is being watched.`,
-    Promotional: `After months of late nights wrestling with a ${clean}, an independent creator discovers a seamless workflow that transforms rough sparks into a cinematic story ready for audiences worldwide.`,
-  };
-  return (
-    templates[genre] ??
-    `A determined outsider stumbles upon a ${clean} that quietly upends their world, forcing an impossible choice between safety and uncovering a truth that changes everything.`
-  );
-}
-
-function enhancePrompt(base: string, genre: Genre): string {
-  const trimmed = base.trim().replace(/\.*$/, "");
-  if (!trimmed) {
-    return generateIdeaFromKeyword("hidden compass", genre);
-  }
-  return `${trimmed}. Drawn into a high-stakes ${genre.toLowerCase()} conflict, the protagonist must form an uneasy alliance with a guarded rival—knowing every step closer to the truth exacts a personal price that could reshape their world forever.`;
-}
-
 export default function StoryCreation() {
   const {
-    createOrUpdateStory,
+    upsertProject,
+    backendConnected,
     draftDraftIdea,
     clearTemplatePrefill,
     notify,
@@ -85,16 +71,22 @@ export default function StoryCreation() {
   const [prompt, setPrompt] = useState(
     "A young cartographer discovers that the stars are moving to reveal a hidden map...",
   );
+  const [title, setTitle] = useState("");
+  const [enhancedPromptText, setEnhancedPromptText] = useState<string | null>(null);
+  const [seedKeyword, setSeedKeyword] = useState<string | null>(null);
   const [previousPrompt, setPreviousPrompt] = useState<string | null>(null);
   const [keyword, setKeyword] = useState("");
   const [showKeywordBar, setShowKeywordBar] = useState(false);
   const [genre, setGenre] = useState<Genre>("Fantasy");
   const [format, setFormat] = useState<StoryFormat>("episodic");
-  const [episodeCount, setEpisodeCount] = useState<number>(6);
-  const [duration, setDuration] = useState<EpisodeDuration>("3-5 min");
+  const [episodeCount, setEpisodeCount] = useState<number>(2);
+  const [duration, setDuration] = useState<EpisodeDuration>("1-3 min");
   const [customDuration, setCustomDuration] = useState("15 min");
   const [language, setLanguage] = useState<StoryLanguage>("English");
   const [enhancing, setEnhancing] = useState(false);
+  const [generatingIdea, setGeneratingIdea] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!draftDraftIdea) return;
@@ -106,41 +98,120 @@ export default function StoryCreation() {
     clearTemplatePrefill();
   }, [draftDraftIdea, clearTemplatePrefill]);
 
-  const handleEnhance = () => {
-    setEnhancing(true);
-    window.setTimeout(() => {
-      setPreviousPrompt(prompt);
-      setPrompt(enhancePrompt(prompt, genre));
-      setEnhancing(false);
-      notify("Prompt enriched with character stakes & conflict");
-    }, 320);
-  };
-
-  const handleGenerateFromKeyword = () => {
-    if (!keyword.trim()) return;
-    setPreviousPrompt(prompt);
-    setPrompt(generateIdeaFromKeyword(keyword, genre));
-    setShowKeywordBar(false);
-    setKeyword("");
-    notify("Generated story premise from your keyword");
-  };
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!prompt.trim()) {
-      notify("Please enter a short story idea first", "info");
+  const handleEnhance = async () => {
+    const trimmed = prompt.trim();
+    if (trimmed.length < 3) {
+      setErrorMsg("Enter a short story idea before enhancing it.");
       return;
     }
-    createOrUpdateStory({
-      prompt,
-      genre,
-      format,
-      episodeCount: format === "single" ? 1 : episodeCount,
-      duration,
-      customDuration: duration === "Custom" ? customDuration : undefined,
-      language,
-    });
-    navigate("/script-studio");
+    setErrorMsg(null);
+    setEnhancing(true);
+    try {
+      const result = await enhancePromptApi({
+        prompt: trimmed,
+        genre,
+        format,
+        episode_count: format === "single" ? 1 : episodeCount,
+        target_duration_seconds: parseCustomDurationSeconds(duration, customDuration),
+        language,
+      });
+      setPreviousPrompt(prompt);
+      setPrompt(result.enhanced_prompt);
+      setEnhancedPromptText(result.enhanced_prompt);
+      if (!title.trim() && result.title_suggestion) {
+        setTitle(result.title_suggestion);
+      }
+      notify("Prompt enhanced with Gemini AI");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to enhance prompt.";
+      setErrorMsg(msg);
+      notify(msg, "info");
+    } finally {
+      setEnhancing(false);
+    }
+  };
+
+  const handleGenerateFromKeyword = async () => {
+    const kw = keyword.trim();
+    if (!kw) return;
+    setErrorMsg(null);
+    setGeneratingIdea(true);
+    try {
+      const result = await generateStoryIdea({
+        keyword: kw,
+        genre,
+        format,
+        episode_count: format === "single" ? 1 : episodeCount,
+        language,
+      });
+      setPreviousPrompt(prompt);
+      setSeedKeyword(kw);
+      setTitle(result.title);
+      setPrompt(result.idea);
+      setEnhancedPromptText(null);
+      setShowKeywordBar(false);
+      setKeyword("");
+      notify(`Generated "${result.title}" from your keyword`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to generate idea.";
+      setErrorMsg(msg);
+      notify(msg, "info");
+    } finally {
+      setGeneratingIdea(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedPrompt = prompt.trim();
+    if (!trimmedPrompt) {
+      setErrorMsg("Please enter a short story idea first.");
+      return;
+    }
+    setErrorMsg(null);
+    setSubmitting(true);
+    try {
+      const targetSeconds = parseCustomDurationSeconds(duration, customDuration);
+      const created = await createStory({
+        title: title.trim() || undefined,
+        seed_keyword: seedKeyword || undefined,
+        user_prompt: trimmedPrompt,
+        enhanced_prompt: enhancedPromptText || undefined,
+        genre,
+        format,
+        episode_count: format === "single" ? 1 : episodeCount,
+        duration_preset: duration === "Custom" ? "custom" : duration,
+        target_duration_seconds: targetSeconds,
+        language,
+      });
+      const outline = await generateOutline(created.id);
+      const episodes = await listEpisodesApi(created.id);
+      const merged = mapBackendStoryToProject(
+        {
+          ...created,
+          status: outline.status,
+          synopsis: outline.synopsis,
+          main_plots: outline.main_plots,
+          sub_plots: outline.sub_plots,
+          character_arcs: outline.character_arcs,
+          episode_plans: outline.episode_plans,
+          outline_approved_at: outline.outline_approved_at,
+        },
+        episodes,
+      );
+      upsertProject(merged, true);
+      notify(`Created "${merged.title}" & generated outline draft`);
+      navigate("/script-studio");
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : "Could not create story and outline draft.";
+      setErrorMsg(msg);
+      notify(msg, "info");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -177,6 +248,18 @@ export default function StoryCreation() {
             </button>
           </div>
 
+          {errorMsg && (
+            <div className="rounded-xl border border-[#7f1d1d] bg-[#2a1215] px-4 py-3 text-[13px] text-[#fca5a5]">
+              {errorMsg}
+            </div>
+          )}
+
+          {backendConnected === false && (
+            <div className="rounded-xl border border-[#713f12] bg-[#261b0b] px-4 py-3 text-[12.5px] text-[#fcd34d]">
+              Backend API is not reachable right now. Start the FastAPI server on port 8001 to generate AI ideas and drafts.
+            </div>
+          )}
+
           {showKeywordBar && (
             <div className="flex flex-col sm:flex-row gap-2.5 p-3.5 rounded-xl border border-[#4c3a7a] bg-[#161321]">
               <input
@@ -186,7 +269,7 @@ export default function StoryCreation() {
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    handleGenerateFromKeyword();
+                    void handleGenerateFromKeyword();
                   }
                 }}
                 placeholder="Enter a keyword (e.g. lost lighthouse, time loop, desert ship)..."
@@ -194,13 +277,32 @@ export default function StoryCreation() {
               />
               <button
                 type="button"
-                onClick={handleGenerateFromKeyword}
-                className="sv-btn-primary text-xs px-4 py-2"
+                onClick={() => void handleGenerateFromKeyword()}
+                disabled={generatingIdea}
+                className="sv-btn-primary text-xs px-4 py-2 disabled:opacity-60"
               >
-                Generate idea
+                {generatingIdea ? "Generating..." : "Generate idea"}
               </button>
             </div>
           )}
+
+          {/* Optional Title */}
+          <div>
+            <label
+              htmlFor="story-title"
+              className="sv-eyebrow block text-[#a1a1aa] mb-2"
+            >
+              Story title (optional)
+            </label>
+            <input
+              id="story-title"
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="Leave blank to auto-generate a title"
+              className="w-full rounded-xl bg-[#0d0d11] border border-[#2a2a33] focus:border-[#8b5cf6] focus:outline-none px-4 py-2.5 text-[14px] text-[#f4f4f6] placeholder-[#646470]"
+            />
+          </div>
 
           {/* Prompt */}
           <div>
@@ -420,8 +522,16 @@ export default function StoryCreation() {
 
           {/* Submit */}
           <div className="pt-2 flex justify-end">
-            <button type="submit" className="sv-btn-primary px-6 py-2.5">
-              <span>Generate story direction</span>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="sv-btn-primary px-6 py-2.5 disabled:opacity-60"
+            >
+              <span>
+                {submitting
+                  ? "Creating story & outline..."
+                  : "Generate story direction"}
+              </span>
               <IconArrowRight className="w-4 h-4" />
             </button>
           </div>

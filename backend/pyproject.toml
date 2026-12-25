@@ -9,18 +9,19 @@ dependencies = [
     "asyncpg>=0.32.0",
     "fastapi[standard]>=0.168.4",
     "litellm>=1.115.0",
+    "pydantic-settings>=2.0",
     "sqlalchemy[asyncio]>=2.1.10",
 ]
 
 [tool.fastapi]
-entrypoint = "src.main:app"
+entrypoint = "src.storyverse.main:app"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/backend"]
+packages = ["src/storyverse"]
 
 [dependency-groups]
 dev = ["ty>=1.5.0"]
