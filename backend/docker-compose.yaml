@@ -1,6 +1,6 @@
 services:
   postgres:
-    restart: always
+    restart: unless-stopped
     image: postgres:19-trixie
     environment:
       - POSTGRES_PASSWORD=password
