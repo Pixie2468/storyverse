@@ -139,6 +139,9 @@ export interface BackendEpisode {
   continuity_valid: boolean | null;
   continuity_notes: string | null;
   target_duration_seconds: number;
+  estimated_duration_seconds?: number;
+  dialogue_words?: number;
+  total_words?: number;
   status: string;
   script_approved_at: string | null;
   created_at: string;
@@ -336,6 +339,236 @@ export function generateEpisodeDraftApi(
   );
 }
 
+export interface EpisodeStreamStartedEvent {
+  job_id: string;
+  story_id: string;
+  episode_id: string;
+  episode_number: number;
+  target_duration_seconds: number;
+  planned_scene_count: number;
+  target_dialogue_words: number;
+}
+
+export interface EpisodeStreamStatusEvent {
+  phase: string;
+  message: string;
+  scene_number?: number;
+  total_scenes?: number;
+}
+
+export interface EpisodeStreamBeat {
+  scene_number: number;
+  title: string;
+  slugline: string;
+  target_duration_seconds: number;
+  beat_summary: string;
+}
+
+export interface EpisodeStreamPlanEvent {
+  episode_title: string;
+  total_scenes: number;
+  target_duration_seconds: number;
+  beats: EpisodeStreamBeat[];
+}
+
+export interface EpisodeStreamSceneEvent {
+  scene: BackendScriptScene;
+  scene_number: number;
+  total_scenes: number;
+  scene_duration_seconds: number;
+  scene_dialogue_words: number;
+  scene_total_words: number;
+  accumulated_duration_seconds: number;
+  target_duration_seconds: number;
+  accumulated_words: number;
+  accumulated_dialogue_words: number;
+}
+
+export interface EpisodeStreamCompleteEvent {
+  job_id: string;
+  episode: BackendEpisode;
+  total_scenes: number;
+  actual_duration_seconds: number;
+  target_duration_seconds: number;
+  total_words: number;
+  dialogue_words: number;
+  continuity_issues: string[];
+}
+
+export interface EpisodeStreamErrorEvent {
+  code: string;
+  message: string;
+}
+
+export interface EpisodeStreamHandlers {
+  onStarted?: (event: EpisodeStreamStartedEvent) => void;
+  onStatus?: (event: EpisodeStreamStatusEvent) => void;
+  onPlan?: (event: EpisodeStreamPlanEvent) => void;
+  onScene?: (event: EpisodeStreamSceneEvent) => void;
+  onComplete?: (event: EpisodeStreamCompleteEvent) => void;
+  onError?: (event: EpisodeStreamErrorEvent) => void;
+}
+
+export async function streamEpisodeDraftApi(
+  storyId: string,
+  episodeNumber: number,
+  options: { instructions?: string; include_follow_cta_suggestion?: boolean },
+  handlers: EpisodeStreamHandlers,
+  signal?: AbortSignal,
+): Promise<void> {
+  const url = `${API_V1}/stories/${storyId}/episodes/${episodeNumber}/generate/stream`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
+      body: JSON.stringify({
+        instructions: options.instructions,
+        include_follow_cta_suggestion: options.include_follow_cta_suggestion ?? false,
+      }),
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
+    throw new ApiError(
+      `Cannot reach StoryVerse backend at ${API_BASE_URL}. Make sure the API server is running.`,
+      0,
+      "network_error",
+      err,
+    );
+  }
+
+  if (!response.ok) {
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    const errObj =
+      body && typeof body === "object" && "error" in body
+        ? (body as { error?: { code?: string; message?: string; details?: unknown } }).error
+        : undefined;
+    throw new ApiError(
+      errObj?.message || `Streaming request failed with status ${response.status}.`,
+      response.status,
+      errObj?.code || "http_error",
+      errObj?.details,
+    );
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new ApiError("Browser did not receive a readable SSE stream.", 0, "stream_error");
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const dispatchBlock = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(":")) continue;
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+    const rawData = dataLines.join("\n");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawData);
+    } catch {
+      return;
+    }
+
+    switch (eventName) {
+      case "started":
+        handlers.onStarted?.(parsed as EpisodeStreamStartedEvent);
+        break;
+      case "status":
+        handlers.onStatus?.(parsed as EpisodeStreamStatusEvent);
+        break;
+      case "plan":
+        handlers.onPlan?.(parsed as EpisodeStreamPlanEvent);
+        break;
+      case "scene":
+        handlers.onScene?.(parsed as EpisodeStreamSceneEvent);
+        break;
+      case "complete":
+        handlers.onComplete?.(parsed as EpisodeStreamCompleteEvent);
+        break;
+      case "error": {
+        const errEvt = parsed as EpisodeStreamErrorEvent;
+        handlers.onError?.(errEvt);
+        throw new ApiError(errEvt.message || "Episode generation failed.", 502, errEvt.code);
+      }
+      default:
+        break;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      buffer += decoder.decode();
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    let separatorIndex = buffer.indexOf("\n\n");
+    while (separatorIndex !== -1) {
+      const block = buffer.slice(0, separatorIndex);
+      buffer = buffer.slice(separatorIndex + 2);
+      if (block.trim()) {
+        dispatchBlock(block);
+      }
+      separatorIndex = buffer.indexOf("\n\n");
+    }
+  }
+
+  if (buffer.trim()) {
+    dispatchBlock(buffer);
+  }
+}
+
+export function formatMmSs(seconds: number): string {
+  const safe = Math.max(0, Math.round(seconds));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function mapBackendSceneToFrontend(
+  episodeId: string,
+  sc: BackendScriptScene,
+  fallbackIndex: number,
+): ScriptScene {
+  const num = sc.scene_number || fallbackIndex + 1;
+  return {
+    id: `${episodeId}-sc-${num}`,
+    number: num,
+    title: sc.title || `Scene ${String(num).padStart(2, "0")}`,
+    slugline: sc.slugline,
+    durationEst: formatDurationSeconds(sc.estimated_duration_seconds || 60),
+    actionOpening: sc.action_opening,
+    dialogue: (sc.dialogue ?? []).map((dl, dIdx) => ({
+      id: `${episodeId}-sc-${num}-dl-${dIdx + 1}`,
+      speaker: dl.speaker,
+      line: dl.line,
+    })),
+    actionClosing: sc.action_closing,
+  };
+}
+
 export function generateAllEpisodesApi(
   storyId: string,
   options?: {
@@ -474,20 +707,12 @@ function mapStoryStage(status: string): {
 }
 
 export function mapBackendEpisodeToFrontend(ep: BackendEpisode): EpisodeScript {
-  const scenes: ScriptScene[] = (ep.script_scenes ?? []).map((sc, sIdx) => ({
-    id: `${ep.id}-sc-${sc.scene_number || sIdx + 1}`,
-    number: sc.scene_number || sIdx + 1,
-    title: sc.title || `Scene ${String(sIdx + 1).padStart(2, "0")}`,
-    slugline: sc.slugline,
-    durationEst: formatDurationSeconds(sc.estimated_duration_seconds || 60),
-    actionOpening: sc.action_opening,
-    dialogue: (sc.dialogue ?? []).map((dl, dIdx) => ({
-      id: `${ep.id}-sc-${sc.scene_number || sIdx + 1}-dl-${dIdx + 1}`,
-      speaker: dl.speaker,
-      line: dl.line,
-    })),
-    actionClosing: sc.action_closing,
-  }));
+  const scenes: ScriptScene[] = (ep.script_scenes ?? []).map((sc, sIdx) =>
+    mapBackendSceneToFrontend(ep.id, sc, sIdx),
+  );
+  const computedEst =
+    ep.estimated_duration_seconds ??
+    (ep.script_scenes ?? []).reduce((sum, sc) => sum + (sc.estimated_duration_seconds || 0), 0);
 
   return {
     id: ep.id,
@@ -496,6 +721,10 @@ export function mapBackendEpisodeToFrontend(ep: BackendEpisode): EpisodeScript {
     status: ep.status === "script_approved" ? "approved" : "draft",
     backendStatus: ep.status,
     generated: scenes.length > 0,
+    targetDurationSeconds: ep.target_duration_seconds,
+    estimatedDurationSeconds: computedEst,
+    dialogueWords: ep.dialogue_words ?? 0,
+    totalWords: ep.total_words ?? 0,
     scenes,
     followCtaEnabled: Boolean(ep.follow_cta && ep.follow_cta.trim()),
     followCtaText: ep.follow_cta ?? "",
@@ -631,6 +860,7 @@ export function mapBackendStoryToProject(
     id: story.id,
     backendId: story.id,
     backendStatus: story.status,
+    targetDurationSeconds: story.target_duration_seconds,
     title: story.title,
     tagline: prompt.length > 68 ? `${prompt.slice(0, 65)}...` : prompt,
     prompt,

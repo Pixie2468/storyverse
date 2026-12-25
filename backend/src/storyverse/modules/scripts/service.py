@@ -1,8 +1,12 @@
-"""Business logic for Script Studio outlines, episode drafts, continuity, and approvals."""
+"""Business logic for Script Studio outlines, multi-call scene-by-scene drafting, SSE, and continuity."""
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
 from typing import Any
 
@@ -14,19 +18,31 @@ from storyverse.core.exceptions import (
     InvalidStateTransitionError,
     NotFoundError,
 )
+from storyverse.db.session import AsyncSessionLocal
 from storyverse.integrations.llm.base import LLMProvider
 from storyverse.modules.jobs import service as jobs_service
-from storyverse.modules.jobs.models import JobType
+from storyverse.modules.jobs.models import JobStatus, JobType
 from storyverse.modules.scripts.continuity import (
     build_continuity_context,
     build_validation_snapshot,
     format_scenes_as_script_text,
 )
 from storyverse.modules.scripts.models import Episode, EpisodeStatus
+from storyverse.modules.scripts.pacing import (
+    EpisodePacingPlan,
+    count_dialogue_words,
+    count_total_words,
+    estimate_scene_duration_seconds,
+    plan_episode_pacing,
+    scene_needs_expansion,
+)
 from storyverse.modules.scripts.prompts import (
     build_continuity_validation_messages,
-    build_episode_draft_messages,
+    build_episode_beat_sheet_messages,
+    build_episode_finalize_messages,
     build_outline_generation_messages,
+    build_scene_expansion_messages,
+    build_single_scene_messages,
 )
 from storyverse.modules.scripts.schemas import (
     AllEpisodesGenerateRequest,
@@ -38,13 +54,21 @@ from storyverse.modules.scripts.schemas import (
     EpisodeResponse,
     EpisodeScriptGenerateRequest,
     EpisodeUpdateRequest,
-    GeneratedEpisodeDraft,
+    GeneratedEpisodeBeatSheet,
+    GeneratedEpisodeFinalize,
     GeneratedOutline,
+    GeneratedSingleScene,
     OutlineResponse,
     OutlineUpdateRequest,
+    SceneBeat,
+    ScriptScene,
 )
 from storyverse.modules.stories import service as stories_service
 from storyverse.modules.stories.models import Story, StoryStatus
+
+logger = logging.getLogger(__name__)
+
+SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 
 def _serialize_outline_response(
@@ -100,6 +124,45 @@ def _normalize_episode_plans(
                     "summary": "",
                     "cliffhanger_or_ending": "",
                 }
+            )
+    return normalized
+
+
+def _normalize_scene_beats(
+    raw_beats: list[SceneBeat],
+    pacing: EpisodePacingPlan,
+    episode_plan: dict[str, Any] | None,
+) -> list[SceneBeat]:
+    """Ensure the beat list matches the planned scene count and exact duration budgets."""
+    fallback_summary = (
+        str(episode_plan.get("summary") or "Advance the episode's central conflict.")
+        if episode_plan
+        else "Advance the episode's central conflict with escalating stakes."
+    )
+    normalized: list[SceneBeat] = []
+    for idx, budget in enumerate(pacing.scenes):
+        if idx < len(raw_beats):
+            beat = raw_beats[idx]
+            normalized.append(
+                beat.model_copy(
+                    update={
+                        "scene_number": budget.scene_number,
+                        "target_duration_seconds": budget.target_duration_seconds,
+                    }
+                )
+            )
+        else:
+            normalized.append(
+                SceneBeat(
+                    scene_number=budget.scene_number,
+                    title=f"Scene {budget.scene_number:02d}",
+                    slugline="INT. STORY LOCATION — CONTINUOUS",
+                    target_duration_seconds=budget.target_duration_seconds,
+                    beat_summary=fallback_summary,
+                    characters_present=[],
+                    opening_connection="Continues directly from the previous scene's final beat.",
+                    ending_hook="Pushes tension cleanly into the next beat.",
+                )
             )
     return normalized
 
@@ -245,7 +308,6 @@ async def update_outline(
         story.episode_plans = normalized_plans
         await _sync_episode_placeholders(db, story, normalized_plans)
 
-    # Editing an approved outline reopens approval.
     story.outline_approved_at = None
     story.status = StoryStatus.OUTLINE_PENDING_APPROVAL
     await db.flush()
@@ -279,14 +341,12 @@ async def approve_outline(
     return _serialize_outline_response(story)
 
 
-async def generate_episode_draft(
+async def prepare_episode_generation(
     db: AsyncSession,
-    llm: LLMProvider,
     story_id: uuid.UUID,
     episode_number: int,
-    payload: EpisodeScriptGenerateRequest,
-) -> EpisodeGenerationResponse:
-    """Generate a draft script for one episode with strict continuity & CTA isolation."""
+) -> tuple[Story, Episode, Episode | None]:
+    """Validate preconditions before starting episode draft generation or SSE stream."""
     story = await stories_service.get_story(db, story_id)
     if episode_number < 1 or episode_number > story.episode_count:
         raise DomainValidationError(
@@ -306,7 +366,6 @@ async def generate_episode_draft(
                 f"Episode {episode_number} so episodic continuity is preserved."
             )
 
-    # Ensure target episode row exists.
     stmt = select(Episode).where(
         Episode.story_id == story.id,
         Episode.episode_number == episode_number,
@@ -324,7 +383,28 @@ async def generate_episode_draft(
         db.add(episode)
         await db.flush()
 
+    return story, episode, previous_episode
+
+
+async def _run_episode_draft_pipeline(
+    db: AsyncSession,
+    llm: LLMProvider,
+    *,
+    story_id: uuid.UUID,
+    episode_number: int,
+    payload: EpisodeScriptGenerateRequest,
+    commit_per_step: bool,
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    """Multi-call generator: beat sheet -> scene 1..N (with expansion guard) -> continuity finalize."""
+    story, episode, previous_episode = await prepare_episode_generation(
+        db, story_id, episode_number
+    )
+    target_duration_seconds = episode.target_duration_seconds or story.target_duration_seconds
+    pacing = plan_episode_pacing(target_duration_seconds)
+    episode_plan = _find_episode_plan(story, episode_number)
+    # Strictly sanitized: follow_cta is NEVER read here.
     continuity_context = build_continuity_context(previous_episode)
+
     job = await jobs_service.create_running_job(
         db,
         job_type=JobType.SCRIPT_GENERATION,
@@ -333,64 +413,337 @@ async def generate_episode_draft(
         episode_id=episode.id,
         payload={
             "episode_number": episode_number,
+            "target_duration_seconds": target_duration_seconds,
+            "planned_scene_count": pacing.scene_count,
+            "target_dialogue_words": pacing.total_target_dialogue_words,
             "include_follow_cta_suggestion": payload.include_follow_cta_suggestion,
             "instructions": payload.instructions,
         },
     )
+    if commit_per_step:
+        await db.commit()
+
+    yield (
+        "started",
+        {
+            "job_id": str(job.id),
+            "story_id": str(story.id),
+            "episode_id": str(episode.id),
+            "episode_number": episode_number,
+            "target_duration_seconds": pacing.target_duration_seconds,
+            "planned_scene_count": pacing.scene_count,
+            "target_dialogue_words": pacing.total_target_dialogue_words,
+        },
+    )
 
     try:
-        messages = build_episode_draft_messages(
+        # Phase 1: Scene-by-scene beat sheet.
+        yield (
+            "status",
+            {
+                "phase": "planning",
+                "message": (
+                    f"Planning {pacing.scene_count} scenes for "
+                    f"{round(pacing.target_duration_seconds / 60, 1)} min target..."
+                ),
+            },
+        )
+        beat_messages = build_episode_beat_sheet_messages(
             story=story,
             episode_number=episode_number,
             episode_plan=episode_plan,
+            pacing=pacing,
             continuity_context=continuity_context,
-            include_follow_cta_suggestion=payload.include_follow_cta_suggestion,
             extra_instructions=payload.instructions,
         )
-        draft = await llm.generate_structured(
-            messages,
-            response_model=GeneratedEpisodeDraft,
+        beat_sheet = await llm.generate_structured(
+            beat_messages,
+            response_model=GeneratedEpisodeBeatSheet,
         )
+        beats = _normalize_scene_beats(beat_sheet.beats, pacing, episode_plan)
+        episode_title = beat_sheet.title.strip() or episode.title or f"Episode {episode_number:02d}"
+
+        episode.title = episode_title
+        episode.script_scenes = []
+        episode.script_text = ""
+        episode.script_approved_at = None
+        episode.status = EpisodeStatus.DRAFT
+        job.progress_pct = 12
+        await db.flush()
+        if commit_per_step:
+            await db.commit()
+
+        yield (
+            "plan",
+            {
+                "episode_title": episode_title,
+                "total_scenes": len(beats),
+                "target_duration_seconds": pacing.target_duration_seconds,
+                "beats": [beat.model_dump(mode="json") for beat in beats],
+            },
+        )
+
+        # Phase 2: One LLM call per scene (with auto-expansion guard if under-length).
+        generated_scenes: list[ScriptScene] = []
+        scene_summaries: list[str] = []
+        accumulated_seconds = 0
+        accumulated_words = 0
+        accumulated_dialogue_words = 0
+
+        for idx, (beat, budget) in enumerate(zip(beats, pacing.scenes, strict=True)):
+            scene_num = idx + 1
+            yield (
+                "status",
+                {
+                    "phase": "writing_scene",
+                    "scene_number": scene_num,
+                    "total_scenes": len(beats),
+                    "message": f"Writing scene {scene_num} of {len(beats)}: {beat.title}...",
+                },
+            )
+
+            scene_messages = build_single_scene_messages(
+                story=story,
+                episode_number=episode_number,
+                episode_title=episode_title,
+                episode_plan=episode_plan,
+                all_beats=beats,
+                current_beat=beat,
+                budget=budget,
+                continuity_context=continuity_context,
+                previous_scene=generated_scenes[-1] if generated_scenes else None,
+                previous_scene_end_summary=scene_summaries[-1] if scene_summaries else None,
+                extra_instructions=payload.instructions,
+            )
+            single_result = await llm.generate_structured(
+                scene_messages,
+                response_model=GeneratedSingleScene,
+            )
+            scene = single_result.scene.model_copy(update={"scene_number": scene_num})
+            scene_end_summary = single_result.scene_end_summary
+
+            # Enforce pacing budget with one targeted expansion call if too short.
+            if scene_needs_expansion(scene, budget):
+                yield (
+                    "status",
+                    {
+                        "phase": "expanding_scene",
+                        "scene_number": scene_num,
+                        "total_scenes": len(beats),
+                        "message": (
+                            f"Expanding scene {scene_num} of {len(beats)} "
+                            f"to match {budget.target_duration_seconds}s pacing..."
+                        ),
+                    },
+                )
+                try:
+                    expand_messages = build_scene_expansion_messages(
+                        story=story,
+                        episode_title=episode_title,
+                        beat=beat,
+                        budget=budget,
+                        draft_scene=scene,
+                    )
+                    expanded_result = await llm.generate_structured(
+                        expand_messages,
+                        response_model=GeneratedSingleScene,
+                    )
+                    expanded_scene = expanded_result.scene.model_copy(
+                        update={"scene_number": scene_num}
+                    )
+                    if estimate_scene_duration_seconds(
+                        expanded_scene
+                    ) > estimate_scene_duration_seconds(scene):
+                        scene = expanded_scene
+                        scene_end_summary = expanded_result.scene_end_summary
+                except Exception as expand_exc:
+                    logger.warning(
+                        "Scene %d expansion skipped due to error: %s",
+                        scene_num,
+                        expand_exc,
+                    )
+
+            real_duration = estimate_scene_duration_seconds(scene)
+            scene = scene.model_copy(update={"estimated_duration_seconds": real_duration})
+            scene_dl_words = count_dialogue_words(scene)
+            scene_total_words = count_total_words(scene)
+
+            generated_scenes.append(scene)
+            scene_summaries.append(scene_end_summary)
+            accumulated_seconds += real_duration
+            accumulated_words += scene_total_words
+            accumulated_dialogue_words += scene_dl_words
+
+            # Persist progressively so completed scenes survive disconnects.
+            episode.script_scenes = [s.model_dump(mode="json") for s in generated_scenes]
+            episode.script_text = format_scenes_as_script_text(generated_scenes)
+            job.progress_pct = min(90, 12 + round((scene_num / len(beats)) * 78))
+            await db.flush()
+            if commit_per_step:
+                await db.commit()
+
+            yield (
+                "scene",
+                {
+                    "scene": scene.model_dump(mode="json"),
+                    "scene_number": scene_num,
+                    "total_scenes": len(beats),
+                    "scene_duration_seconds": real_duration,
+                    "scene_dialogue_words": scene_dl_words,
+                    "scene_total_words": scene_total_words,
+                    "accumulated_duration_seconds": accumulated_seconds,
+                    "target_duration_seconds": pacing.target_duration_seconds,
+                    "accumulated_words": accumulated_words,
+                    "accumulated_dialogue_words": accumulated_dialogue_words,
+                },
+            )
+
+        # Phase 3: Extract continuity ledger & check opening continuity.
+        yield (
+            "status",
+            {
+                "phase": "finalizing",
+                "message": "Extracting continuity ledger & validating flow...",
+            },
+        )
+        finalize_messages = build_episode_finalize_messages(
+            story=story,
+            episode_number=episode_number,
+            episode_title=episode_title,
+            scenes=generated_scenes,
+            scene_summaries=scene_summaries,
+            continuity_context=continuity_context,
+            include_follow_cta_suggestion=payload.include_follow_cta_suggestion,
+        )
+        finalized = await llm.generate_structured(
+            finalize_messages,
+            response_model=GeneratedEpisodeFinalize,
+            temperature=0.3,
+        )
+
+        episode.title = episode_title
+        episode.script_scenes = [s.model_dump(mode="json") for s in generated_scenes]
+        episode.script_text = format_scenes_as_script_text(generated_scenes)
+        episode.continuity_state = finalized.continuity_state.model_dump(mode="json")
+        episode.continuity_valid = finalized.continuity_check.valid
+        episode.continuity_notes = finalized.continuity_check.notes
+        episode.status = EpisodeStatus.SCRIPT_GENERATED
+        episode.script_approved_at = None
+
+        if (
+            payload.include_follow_cta_suggestion
+            and finalized.suggested_follow_cta
+            and not episode.follow_cta
+        ):
+            episode.follow_cta = finalized.suggested_follow_cta.strip()
+
+        story.status = StoryStatus.SCRIPT_PENDING_APPROVAL
+        await jobs_service.complete_job(
+            db,
+            job,
+            result={
+                "episode_number": episode_number,
+                "scene_count": len(generated_scenes),
+                "actual_duration_seconds": accumulated_seconds,
+                "target_duration_seconds": pacing.target_duration_seconds,
+                "total_words": accumulated_words,
+                "dialogue_words": accumulated_dialogue_words,
+                "continuity_valid": finalized.continuity_check.valid,
+            },
+        )
+        await db.flush()
+        await db.refresh(episode)
+        if commit_per_step:
+            await db.commit()
+
+        yield (
+            "complete",
+            {
+                "job_id": str(job.id),
+                "episode": EpisodeResponse.model_validate(episode).model_dump(mode="json"),
+                "total_scenes": len(generated_scenes),
+                "actual_duration_seconds": accumulated_seconds,
+                "target_duration_seconds": pacing.target_duration_seconds,
+                "total_words": accumulated_words,
+                "dialogue_words": accumulated_dialogue_words,
+                "continuity_issues": finalized.continuity_check.issues,
+            },
+        )
+    except asyncio.CancelledError:
+        job.status = JobStatus.CANCELLED
+        job.error_message = "Stream cancelled by client."
+        job.completed_at = datetime.now(UTC)
+        await db.commit()
+        raise
     except Exception as exc:
         await jobs_service.fail_job(db, job, error_message=str(exc))
         await db.commit()
         raise
 
-    episode.title = draft.title
-    episode.script_scenes = [scene.model_dump(mode="json") for scene in draft.scenes]
-    # Deliberately excludes follow_cta.
-    episode.script_text = format_scenes_as_script_text(draft.scenes)
-    episode.continuity_state = draft.continuity_state.model_dump(mode="json")
-    episode.continuity_valid = draft.continuity_check.valid
-    episode.continuity_notes = draft.continuity_check.notes
-    episode.status = EpisodeStatus.SCRIPT_GENERATED
-    episode.script_approved_at = None
 
-    # Only persist suggested CTA if explicitly requested and user hasn't set one.
-    if (
-        payload.include_follow_cta_suggestion
-        and draft.suggested_follow_cta
-        and not episode.follow_cta
-    ):
-        episode.follow_cta = draft.suggested_follow_cta.strip()
+async def stream_episode_draft_events(
+    llm: LLMProvider,
+    *,
+    story_id: uuid.UUID,
+    episode_number: int,
+    payload: EpisodeScriptGenerateRequest,
+    session_factory: SessionFactory | None = None,
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    """Own a dedicated DB session for the lifetime of an SSE episode generation stream."""
+    factory = session_factory or AsyncSessionLocal
+    async with factory() as session:
+        try:
+            async for event_name, data in _run_episode_draft_pipeline(
+                session,
+                llm,
+                story_id=story_id,
+                episode_number=episode_number,
+                payload=payload,
+                commit_per_step=True,
+            ):
+                yield event_name, data
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception(
+                "SSE episode generation failed for story=%s ep=%d",
+                story_id,
+                episode_number,
+            )
+            yield (
+                "error",
+                {
+                    "code": getattr(exc, "error_code", "generation_failed"),
+                    "message": getattr(exc, "message", str(exc)),
+                },
+            )
 
-    story.status = StoryStatus.SCRIPT_PENDING_APPROVAL
-    await jobs_service.complete_job(
+
+async def generate_episode_draft(
+    db: AsyncSession,
+    llm: LLMProvider,
+    story_id: uuid.UUID,
+    episode_number: int,
+    payload: EpisodeScriptGenerateRequest,
+) -> EpisodeGenerationResponse:
+    """Non-streaming episode draft endpoint powered by the same multi-call scene pipeline."""
+    complete_data: dict[str, Any] | None = None
+    async for event_name, data in _run_episode_draft_pipeline(
         db,
-        job,
-        result={
-            "episode_number": episode_number,
-            "scene_count": len(draft.scenes),
-            "continuity_valid": draft.continuity_check.valid,
-        },
-    )
-    await db.flush()
-    await db.refresh(episode)
+        llm,
+        story_id=story_id,
+        episode_number=episode_number,
+        payload=payload,
+        commit_per_step=False,
+    ):
+        if event_name == "complete":
+            complete_data = data
 
+    assert complete_data is not None
     return EpisodeGenerationResponse(
-        job_id=job.id,
-        episode=EpisodeResponse.model_validate(episode),
-        continuity_issues=draft.continuity_check.issues,
+        job_id=uuid.UUID(complete_data["job_id"]),
+        episode=EpisodeResponse.model_validate(complete_data["episode"]),
+        continuity_issues=list(complete_data.get("continuity_issues", [])),
     )
 
 
@@ -451,10 +804,14 @@ async def update_episode(
     if "title" in updates and updates["title"] is not None:
         episode.title = updates["title"].strip()
     if "script_scenes" in updates and payload.script_scenes is not None:
-        episode.script_scenes = [
-            scene.model_dump(mode="json") for scene in payload.script_scenes
+        recalculated = [
+            scene.model_copy(
+                update={"estimated_duration_seconds": estimate_scene_duration_seconds(scene)}
+            )
+            for scene in payload.script_scenes
         ]
-        episode.script_text = format_scenes_as_script_text(payload.script_scenes)
+        episode.script_scenes = [scene.model_dump(mode="json") for scene in recalculated]
+        episode.script_text = format_scenes_as_script_text(recalculated)
         script_changed = True
     if "follow_cta" in updates:
         raw_cta = updates["follow_cta"]

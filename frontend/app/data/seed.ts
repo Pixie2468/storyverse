@@ -71,6 +71,10 @@ export interface EpisodeScript {
   status: "draft" | "approved";
   backendStatus?: string;
   generated?: boolean;
+  targetDurationSeconds?: number;
+  estimatedDurationSeconds?: number;
+  dialogueWords?: number;
+  totalWords?: number;
   scenes: ScriptScene[];
   followCtaEnabled: boolean;
   followCtaText: string;
@@ -136,6 +140,7 @@ export interface StoryProject {
   id: string;
   backendId?: string;
   backendStatus?: string;
+  targetDurationSeconds?: number;
   title: string;
   tagline: string;
   prompt: string;

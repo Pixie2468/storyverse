@@ -124,6 +124,42 @@ class GeneratedEpisodeDraft(BaseModel):
     suggested_follow_cta: str | None = Field(default=None, max_length=400)
 
 
+class SceneBeat(BaseModel):
+    """Single planned scene beat produced before writing individual scenes."""
+
+    scene_number: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=200)
+    slugline: str = Field(min_length=2, max_length=200)
+    target_duration_seconds: int = Field(ge=15, le=180)
+    beat_summary: str = Field(min_length=15, max_length=1200)
+    characters_present: list[str] = Field(default_factory=list)
+    opening_connection: str = Field(min_length=5, max_length=600)
+    ending_hook: str = Field(min_length=5, max_length=600)
+
+
+class GeneratedEpisodeBeatSheet(BaseModel):
+    """Structured scene-by-scene blueprint for one episode."""
+
+    title: str = Field(min_length=1, max_length=200)
+    beats: list[SceneBeat] = Field(min_length=1, max_length=30)
+
+
+class GeneratedSingleScene(BaseModel):
+    """Structured LLM output for ONE full-length screenplay scene."""
+
+    scene: ScriptScene
+    scene_end_summary: str = Field(min_length=10, max_length=800)
+
+
+class GeneratedEpisodeFinalize(BaseModel):
+    """Post-generation continuity snapshot, validation check, and optional isolated CTA."""
+
+    continuity_state: ContinuityState
+    continuity_check: ContinuityCheckResult
+    # Isolated outside scenes, script_text, and continuity_state.
+    suggested_follow_cta: str | None = Field(default=None, max_length=400)
+
+
 # ---------------------------------------------------------------------------
 # Episode API Request / Response DTOs
 # ---------------------------------------------------------------------------
@@ -174,6 +210,41 @@ class EpisodeResponse(BaseModel):
     @property
     def follow_cta_enabled(self) -> bool:
         return bool(self.follow_cta and self.follow_cta.strip())
+
+    @computed_field
+    @property
+    def estimated_duration_seconds(self) -> int:
+        if not self.script_scenes:
+            return 0
+        return sum(int(sc.get("estimated_duration_seconds") or 0) for sc in self.script_scenes)
+
+    @computed_field
+    @property
+    def dialogue_words(self) -> int:
+        if not self.script_scenes:
+            return 0
+        total = 0
+        for sc in self.script_scenes:
+            for line in sc.get("dialogue") or []:
+                text = line.get("line", "")
+                if isinstance(text, str):
+                    total += len(text.split())
+        return total
+
+    @computed_field
+    @property
+    def total_words(self) -> int:
+        if not self.script_scenes:
+            return 0
+        total = self.dialogue_words
+        for sc in self.script_scenes:
+            opening = sc.get("action_opening", "")
+            closing = sc.get("action_closing", "")
+            if isinstance(opening, str):
+                total += len(opening.split())
+            if isinstance(closing, str):
+                total += len(closing.split())
+        return total
 
 
 class EpisodeGenerationResponse(BaseModel):

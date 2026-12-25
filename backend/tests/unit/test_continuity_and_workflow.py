@@ -16,6 +16,7 @@ from storyverse.integrations.llm.base import LLMMessage, LLMProvider, LLMTextRes
 from storyverse.integrations.llm.litellm_client import get_llm_provider
 from storyverse.main import create_app
 from storyverse.modules.jobs.models import GenerationJob
+from storyverse.modules.scripts import service as scripts_service
 from storyverse.modules.scripts.continuity import (
     build_continuity_context,
     build_validation_snapshot,
@@ -27,8 +28,11 @@ from storyverse.modules.scripts.schemas import (
     ContinuityCheckResult,
     ContinuityState,
     DialogueLine,
-    GeneratedEpisodeDraft,
+    GeneratedEpisodeBeatSheet,
+    GeneratedEpisodeFinalize,
     GeneratedOutline,
+    GeneratedSingleScene,
+    SceneBeat,
     ScriptScene,
 )
 from storyverse.modules.stories.models import Story, StoryFormat, StoryStatus
@@ -120,25 +124,113 @@ class _FakeLLM(LLMProvider):
                 ],
             )  # type: ignore[return-value]
 
-        if response_model is GeneratedEpisodeDraft:
-            is_ep_1 = "Write Episode 1 of" in messages[1].content
+        if response_model is GeneratedEpisodeBeatSheet:
+            user_prompt = messages[1].content
+            is_ep_1 = "Break Episode 1 of" in user_prompt
             if is_ep_1:
-                return GeneratedEpisodeDraft(
+                return GeneratedEpisodeBeatSheet(
                     title="The Drifting Dome",
-                    scenes=[
-                        ScriptScene(
+                    beats=[
+                        SceneBeat(
                             scene_number=1,
                             title="Brass Sky",
                             slugline="INT. ROYAL OBSERVATORY — NIGHT",
-                            estimated_duration_seconds=120,
-                            action_opening="Mira adjusts the telescope brass ring as stars slide across the glass.",
-                            dialogue=[
-                                DialogueLine(speaker="Mira", line="The northern belt moved three degrees."),
-                                DialogueLine(speaker="Elian", line="You weren't supposed to measure tonight."),
-                            ],
-                            action_closing="A brass hatch clicks open beneath the central lens.",
-                        )
+                            target_duration_seconds=60,
+                            beat_summary="Mira catches the brass stars drifting off chart.",
+                            characters_present=["Mira", "Elian"],
+                            opening_connection="Establishes the midnight observatory.",
+                            ending_hook="Elian steps out of the shadows with a warning.",
+                        ),
+                        SceneBeat(
+                            scene_number=2,
+                            title="Hidden Hatch",
+                            slugline="INT. ROYAL OBSERVATORY — CONTINUOUS",
+                            target_duration_seconds=60,
+                            beat_summary="Mira confronts Elian until a hatch opens below the lens.",
+                            characters_present=["Mira", "Elian"],
+                            opening_connection="Picks up immediately from Elian's warning.",
+                            ending_hook="Lantern light spills down iron stairs.",
+                        ),
                     ],
+                )  # type: ignore[return-value]
+            return GeneratedEpisodeBeatSheet(
+                title="Below the Lens",
+                beats=[
+                    SceneBeat(
+                        scene_number=1,
+                        title="Iron Descent",
+                        slugline="INT. OBSERVATORY VAULT — CONTINUOUS",
+                        target_duration_seconds=60,
+                        beat_summary="Mira and Elian climb down into the hidden vault.",
+                        characters_present=["Mira", "Elian"],
+                        opening_connection="Resumes at the open hatch from Episode 1.",
+                        ending_hook="A faint ticking echoes below.",
+                    ),
+                    SceneBeat(
+                        scene_number=2,
+                        title="Second Star Clock",
+                        slugline="INT. VAULT CHAMBER — CONTINUOUS",
+                        target_duration_seconds=60,
+                        beat_summary="They discover a second celestial clock running backward.",
+                        characters_present=["Mira", "Elian"],
+                        opening_connection="Follows the ticking sound deeper into the chamber.",
+                        ending_hook="The clock chimes once.",
+                    ),
+                ],
+            )  # type: ignore[return-value]
+
+        if response_model is GeneratedSingleScene:
+            user_prompt = messages[1].content
+            is_scene_1 = "Now write ONLY Scene 1 of" in user_prompt or "Scene 1:" in user_prompt
+            scene_num = 1 if is_scene_1 else 2
+            filler_line = (
+                "The brass ring shifted another three degrees while the city slept below us, "
+                "and every chart my father left behind warned this exact night would arrive "
+                "before the eclipse cleared the ridge."
+            )
+            action_text = (
+                "Lantern light flickers across brass gears, dust motes hanging still in the cold "
+                "observatory air as rain taps faintly against the cracked skylight."
+            )
+            if "The Drifting Dome" in user_prompt:
+                return GeneratedSingleScene(
+                    scene=ScriptScene(
+                        scene_number=scene_num,
+                        title="Brass Sky" if scene_num == 1 else "Hidden Hatch",
+                        slugline="INT. ROYAL OBSERVATORY — NIGHT",
+                        estimated_duration_seconds=60,
+                        action_opening=action_text,
+                        dialogue=[
+                            DialogueLine(speaker="Mira", line=filler_line),
+                            DialogueLine(speaker="Elian", line=filler_line),
+                            DialogueLine(speaker="Mira", line=filler_line),
+                        ],
+                        action_closing="A brass hatch clicks open beneath the central lens.",
+                    ),
+                    scene_end_summary="Mira and Elian witness the brass hatch opening.",
+                )  # type: ignore[return-value]
+            return GeneratedSingleScene(
+                scene=ScriptScene(
+                    scene_number=scene_num,
+                    title="Iron Descent" if scene_num == 1 else "Second Star Clock",
+                    slugline="INT. OBSERVATORY VAULT — CONTINUOUS",
+                    estimated_duration_seconds=60,
+                    action_opening=action_text,
+                    dialogue=[
+                        DialogueLine(speaker="Mira", line=filler_line),
+                        DialogueLine(speaker="Elian", line=filler_line),
+                        DialogueLine(speaker="Mira", line=filler_line),
+                    ],
+                    action_closing="Below them, a second star clock ticks backward.",
+                ),
+                scene_end_summary="They reach the backward-running star clock chamber.",
+            )  # type: ignore[return-value]
+
+        if response_model is GeneratedEpisodeFinalize:
+            user_prompt = messages[1].content
+            is_ep_1 = "Episode 1 of" in user_prompt
+            if is_ep_1:
+                return GeneratedEpisodeFinalize(
                     continuity_state=ContinuityState(
                         ending_location="Royal Observatory central floor",
                         time_of_day="Midnight",
@@ -161,21 +253,7 @@ class _FakeLLM(LLMProvider):
                     ),
                     suggested_follow_cta="Follow for Episode 2 next week!",
                 )  # type: ignore[return-value]
-            return GeneratedEpisodeDraft(
-                title="Below the Lens",
-                scenes=[
-                    ScriptScene(
-                        scene_number=1,
-                        title="Iron Descent",
-                        slugline="INT. OBSERVATORY VAULT — CONTINUOUS",
-                        estimated_duration_seconds=120,
-                        action_opening="Moments after midnight, Mira steps onto the iron stairs clutching the brass astrolabe.",
-                        dialogue=[
-                            DialogueLine(speaker="Mira", line="Bring the torn star chart."),
-                        ],
-                        action_closing="Below them, a second star clock ticks backward.",
-                    )
-                ],
+            return GeneratedEpisodeFinalize(
                 continuity_state=ContinuityState(
                     ending_location="Observatory Vault chamber",
                     time_of_day="Past midnight",
@@ -514,13 +592,44 @@ class TestDraftWorkflowEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(ep1_cta_again.status_code, 200)
             self.assertEqual(ep1_cta_again.json()["status"], EpisodeStatus.SCRIPT_APPROVED.value)
 
-            # 11. Generate Episode 2 draft and prove Episode 1 CTA NEVER leaked into prompt!
-            ep2_gen = await client.post(f"/api/v1/stories/{story_id}/episodes/2/generate")
-            self.assertEqual(ep2_gen.status_code, 200)
-            ep2_llm_messages = fake_llm.calls[-1][1]
-            joined_ep2_prompt = "\n".join(m.content for m in ep2_llm_messages)
-            self.assertIn("Royal Observatory central floor", joined_ep2_prompt)
-            self.assertNotIn(CTA_SENTINEL, joined_ep2_prompt)
+            # 11. Generate Episode 2 draft via SSE and prove Episode 1 CTA NEVER leaked!
+            from contextlib import asynccontextmanager
+            from unittest.mock import patch
+
+            @asynccontextmanager
+            async def fake_session_cm():
+                yield fake_db
+
+            with patch.object(scripts_service, "AsyncSessionLocal", fake_session_cm):
+                ep2_stream = await client.post(
+                    f"/api/v1/stories/{story_id}/episodes/2/generate/stream"
+                )
+            self.assertEqual(ep2_stream.status_code, 200)
+            self.assertIn("text/event-stream", ep2_stream.headers["content-type"])
+            stream_text = ep2_stream.text
+            self.assertIn("event: started", stream_text)
+            self.assertIn("event: plan", stream_text)
+            self.assertIn("event: scene", stream_text)
+            self.assertIn("event: complete", stream_text)
+            self.assertEqual(stream_text.count("event: scene"), 2)
+
+            ep2_calls = [
+                call
+                for call in fake_llm.calls
+                if call[0]
+                in {"GeneratedEpisodeBeatSheet", "GeneratedSingleScene", "GeneratedEpisodeFinalize"}
+                and "Below the Lens" in "\n".join(m.content for m in call[1])
+                or (
+                    call[0] == "GeneratedEpisodeBeatSheet"
+                    and "Break Episode 2 of" in "\n".join(m.content for m in call[1])
+                )
+            ]
+            self.assertTrue(len(ep2_calls) >= 3)
+            for _model_name, msgs in ep2_calls:
+                joined = "\n".join(m.content for m in msgs)
+                self.assertNotIn(CTA_SENTINEL, joined)
+            beat_sheet_prompt = "\n".join(m.content for m in ep2_calls[0][1])
+            self.assertIn("Royal Observatory central floor", beat_sheet_prompt)
 
             # 12. Re-validate Episode 2 continuity and confirm CTA sentinel excluded
             val_res = await client.post(

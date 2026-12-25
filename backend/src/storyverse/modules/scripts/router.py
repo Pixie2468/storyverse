@@ -1,11 +1,14 @@
-"""FastAPI routes for Script Studio (outline, episodic draft generation, continuity, approvals)."""
+"""FastAPI routes for Script Studio (outline, scene-by-scene SSE drafts, continuity, approvals)."""
 
 from __future__ import annotations
 
+import json
 import uuid
-from typing import Annotated
+from collections.abc import AsyncIterator
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from storyverse.db.session import get_db
@@ -27,6 +30,10 @@ from storyverse.modules.scripts.schemas import (
 )
 
 router = APIRouter(prefix="/stories/{story_id}", tags=["Scripts"])
+
+
+def _format_sse(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 @router.post("/outline/generate", response_model=OutlineResponse)
@@ -103,6 +110,41 @@ async def generate_all_episode_drafts_endpoint(
     )
 
 
+@router.post("/episodes/{episode_number}/generate/stream")
+async def stream_episode_draft_endpoint(
+    story_id: uuid.UUID,
+    episode_number: int,
+    db: Annotated[AsyncSession, Depends(get_db)],
+    llm: Annotated[LLMProvider, Depends(get_llm_provider)],
+    payload: EpisodeScriptGenerateRequest | None = None,
+) -> StreamingResponse:
+    """Stream ONE episode draft scene-by-scene over SSE (beat sheet -> scenes -> continuity)."""
+    # Validate preconditions before returning StreamingResponse so errors return proper 4xx JSON.
+    await service.prepare_episode_generation(db, story_id, episode_number)
+    await db.commit()
+
+    request_payload = payload or EpisodeScriptGenerateRequest()
+
+    async def event_generator() -> AsyncIterator[str]:
+        async for event_name, data in service.stream_episode_draft_events(
+            llm,
+            story_id=story_id,
+            episode_number=episode_number,
+            payload=request_payload,
+        ):
+            yield _format_sse(event_name, data)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 @router.post(
     "/episodes/{episode_number}/generate",
     response_model=EpisodeGenerationResponse,
@@ -114,7 +156,7 @@ async def generate_episode_draft_endpoint(
     llm: Annotated[LLMProvider, Depends(get_llm_provider)],
     payload: EpisodeScriptGenerateRequest | None = None,
 ) -> EpisodeGenerationResponse:
-    """Generate a draft script for a specific episode with continuity & CTA isolation."""
+    """Generate a draft script for a specific episode using the multi-call scene pipeline."""
     return await service.generate_episode_draft(
         db,
         llm,

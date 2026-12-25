@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -120,16 +121,53 @@ class LiteLLMProvider(LLMProvider):
         # Lazy import keeps app startup and tests fast when LiteLLM isn't invoked.
         import litellm
 
-        try:
-            return await litellm.acompletion(**kwargs)
-        except LLMGenerationError:
-            raise
-        except Exception as exc:
-            logger.exception("LiteLLM completion failed for model=%s", kwargs.get("model"))
-            raise LLMGenerationError(
-                f"LLM provider request failed: {exc}",
-                details={"model": kwargs.get("model"), "provider": self._provider},
-            ) from exc
+        max_transport_attempts = max(1, self._max_retries + 1)
+        last_exc: Exception | None = None
+        for attempt in range(max_transport_attempts):
+            try:
+                return await litellm.acompletion(**kwargs)
+            except LLMGenerationError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                err_name = type(exc).__name__.lower()
+                err_msg = str(exc).lower()
+                is_transient = any(
+                    marker in err_name or marker in err_msg
+                    for marker in (
+                        "timeout",
+                        "serviceunavailable",
+                        "ratelimit",
+                        "internalservererror",
+                        "503",
+                        "429",
+                        "500",
+                        "badgateway",
+                        "connectionerror",
+                    )
+                )
+                if is_transient and attempt + 1 < max_transport_attempts:
+                    wait_sec = 1.5 * (attempt + 1)
+                    logger.warning(
+                        "Transient LiteLLM failure (%s) on attempt %d/%d for model=%s; retrying in %.1fs",
+                        type(exc).__name__,
+                        attempt + 1,
+                        max_transport_attempts,
+                        kwargs.get("model"),
+                        wait_sec,
+                    )
+                    await asyncio.sleep(wait_sec)
+                    continue
+                logger.exception("LiteLLM completion failed for model=%s", kwargs.get("model"))
+                raise LLMGenerationError(
+                    f"LLM provider request failed: {exc}",
+                    details={"model": kwargs.get("model"), "provider": self._provider},
+                ) from exc
+
+        raise LLMGenerationError(
+            f"LLM provider request failed: {last_exc}",
+            details={"model": kwargs.get("model"), "provider": self._provider},
+        )
 
     def _supports_response_schema(self, model: str) -> bool:
         try:
@@ -167,7 +205,7 @@ class LiteLLMProvider(LLMProvider):
         max_tokens: int | None = None,
     ) -> T:
         model = self._ensure_configured()
-        schema_json = json.dumps(response_model.model_json_schema(), indent=2)
+        schema_json = json.dumps(response_model.model_json_schema(), separators=(",", ":"))
         schema_instruction = (
             "Respond with a single valid JSON object matching this JSON Schema. "
             "Do not include markdown code fences, commentary, or extra keys outside the schema.\n"

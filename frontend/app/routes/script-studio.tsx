@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router";
 import type { Route } from "./+types/script-studio";
 import { PageHeader } from "~/components/app-shell";
@@ -14,10 +14,12 @@ import { useStoryVerse } from "~/context/storyverse-context";
 import {
   approveEpisodeApi,
   approveOutlineApi,
-  generateAllEpisodesApi,
-  generateEpisodeDraftApi,
+  formatMmSs,
   generateOutline,
+  mapBackendEpisodeToFrontend,
+  mapBackendSceneToFrontend,
   mapFrontendScenesToBackend,
+  streamEpisodeDraftApi,
   updateEpisodeApi,
   updateOutlineApi,
   validateEpisodeContinuityApi,
@@ -82,7 +84,24 @@ export default function ScriptStudio() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  // Per-episode SSE streaming progress state (strictly one episode at a time).
+  const [streamingEpNumber, setStreamingEpNumber] = useState<number | null>(null);
+  const [streamPhaseMessage, setStreamPhaseMessage] = useState<string>("");
+  const [streamScenesDone, setStreamScenesDone] = useState<number>(0);
+  const [streamTotalScenes, setStreamTotalScenes] = useState<number>(0);
+  const [streamAccumulatedSec, setStreamAccumulatedSec] = useState<number>(0);
+  const [streamTargetSec, setStreamTargetSec] = useState<number>(0);
+  const [streamDialogueWords, setStreamDialogueWords] = useState<number>(0);
+  const streamAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
+
   const isBackendProject = Boolean(activeProject.backendId);
+  const isSingleStory = activeProject.format === "single";
 
   const safeEpIndex = Math.min(
     selectedEpIndex,
@@ -173,28 +192,127 @@ export default function ScriptStudio() {
     });
   };
 
-  const handleGenerateEpisodeDraft = async (epNumber: number) => {
-    await runBackendAction(`gen-ep-${epNumber}`, async (backendId) => {
-      await generateEpisodeDraftApi(backendId, epNumber, {
-        include_follow_cta_suggestion: false,
-      });
-      setSelectedSceneIndex(0);
-      notify(`Generated Episode ${pad2(epNumber)} script draft`);
-    });
+  const handleCancelStream = () => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    setStreamingEpNumber(null);
+    setStreamPhaseMessage("");
+    setBusyAction(null);
+    notify("Stopped draft streaming (completed scenes were saved)", "info");
   };
 
-  const handleGenerateAllDrafts = async () => {
-    await runBackendAction("gen-all", async (backendId) => {
-      const generated = await generateAllEpisodesApi(backendId, {
-        overwrite: false,
-        include_follow_cta_suggestion: false,
-      });
-      notify(
-        generated.length > 0
-          ? `Generated ${generated.length} episode draft(s) sequentially`
-          : "All episode drafts are already generated",
+  const handleGenerateEpisodeDraft = async (epNumber: number) => {
+    const backendId = activeProject.backendId;
+    if (!backendId) return;
+    if (streamingEpNumber !== null) {
+      notify("Wait for the current episode stream to finish or cancel it first.", "info");
+      return;
+    }
+
+    const targetEpisode = activeProject.episodes.find((ep) => ep.number === epNumber);
+    if (!targetEpisode) return;
+
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
+    setActionError(null);
+    setBusyAction(`gen-ep-${epNumber}`);
+    setStreamingEpNumber(epNumber);
+    setStreamPhaseMessage("Connecting to story generator...");
+    setStreamScenesDone(0);
+    setStreamTotalScenes(0);
+    setStreamAccumulatedSec(0);
+    setStreamTargetSec(
+      targetEpisode.targetDurationSeconds ?? activeProject.targetDurationSeconds ?? 0,
+    );
+    setStreamDialogueWords(0);
+    setIsEditingScene(false);
+    setActiveTool("continuity");
+
+    let clearedForNewRun = false;
+    try {
+      await streamEpisodeDraftApi(
+        backendId,
+        epNumber,
+        { include_follow_cta_suggestion: false },
+        {
+          onStarted: (evt) => {
+            setStreamTotalScenes(evt.planned_scene_count);
+            setStreamTargetSec(evt.target_duration_seconds);
+          },
+          onStatus: (evt) => {
+            setStreamPhaseMessage(evt.message);
+          },
+          onPlan: (evt) => {
+            setStreamTotalScenes(evt.total_scenes);
+            setStreamTargetSec(evt.target_duration_seconds);
+            clearedForNewRun = true;
+            updateEpisode(activeProject.id, targetEpisode.id, (ep) => ({
+              ...ep,
+              title: evt.episode_title || ep.title,
+              status: "draft",
+              scenes: [],
+              estimatedDurationSeconds: 0,
+              dialogueWords: 0,
+              totalWords: 0,
+              continuityNote: "Streaming scenes in progress...",
+            }));
+            setSelectedSceneIndex(0);
+          },
+          onScene: (evt) => {
+            setStreamScenesDone(evt.scene_number);
+            setStreamTotalScenes(evt.total_scenes);
+            setStreamAccumulatedSec(evt.accumulated_duration_seconds);
+            setStreamTargetSec(evt.target_duration_seconds);
+            setStreamDialogueWords(evt.accumulated_dialogue_words);
+            const mapped = mapBackendSceneToFrontend(
+              targetEpisode.id,
+              evt.scene,
+              evt.scene_number - 1,
+            );
+            updateEpisode(activeProject.id, targetEpisode.id, (ep) => {
+              const baseScenes = clearedForNewRun ? ep.scenes : [];
+              clearedForNewRun = true;
+              const nextScenes = [...baseScenes.filter((s) => s.number !== mapped.number), mapped].sort(
+                (a, b) => a.number - b.number,
+              );
+              return {
+                ...ep,
+                generated: true,
+                scenes: nextScenes,
+                estimatedDurationSeconds: evt.accumulated_duration_seconds,
+                dialogueWords: evt.accumulated_dialogue_words,
+                totalWords: evt.accumulated_words,
+              };
+            });
+          },
+          onComplete: (evt) => {
+            const finalEp = mapBackendEpisodeToFrontend(evt.episode);
+            updateEpisode(activeProject.id, targetEpisode.id, () => finalEp);
+            notify(
+              `${isSingleStory ? "Story draft" : `Episode ${pad2(epNumber)}`} ready — ` +
+                `est. ${formatMmSs(evt.actual_duration_seconds)} (${evt.dialogue_words} dialogue words)`,
+            );
+          },
+        },
+        controller.signal,
       );
-    });
+      await refreshBackendProject(backendId);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        await refreshBackendProject(backendId);
+        return;
+      }
+      const msg = err instanceof Error ? err.message : "Episode streaming failed.";
+      setActionError(msg);
+      notify(msg, "info");
+      await refreshBackendProject(backendId);
+    } finally {
+      streamAbortRef.current = null;
+      setStreamingEpNumber(null);
+      setStreamPhaseMessage("");
+      setBusyAction(null);
+    }
   };
 
   const handleSaveEpisodeToBackend = async () => {
@@ -380,22 +498,21 @@ export default function ScriptStudio() {
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
           {isBackendProject && (
-            <button
-              type="button"
-              disabled={!activeProject.outline.approved || busyAction !== null}
-              onClick={() => void handleGenerateAllDrafts()}
-              className="sv-btn-secondary py-2 px-3.5 text-[12.5px] disabled:opacity-50"
-            >
-              <span>
-                {busyAction === "gen-all"
-                  ? "Generating drafts..."
-                  : "Generate all drafts"}
-              </span>
-            </button>
+            <span className="text-[11px] font-mono text-[#a1a1aa] px-2.5 py-1 rounded-lg border border-[#2a2a33] bg-[#141419]">
+              EST. {formatMmSs(activeEpisode.estimatedDurationSeconds ?? 0)} / TARGET{" "}
+              {formatMmSs(
+                activeEpisode.targetDurationSeconds ??
+                  activeProject.targetDurationSeconds ??
+                  180,
+              )}
+              {(activeEpisode.dialogueWords ?? 0) > 0
+                ? ` · ${activeEpisode.dialogueWords} DL WORDS`
+                : ""}
+            </span>
           )}
           <button
             type="button"
-            disabled={activeEpisode.scenes.length === 0}
+            disabled={activeEpisode.scenes.length === 0 || streamingEpNumber !== null}
             onClick={() => setExportOpen(true)}
             className="sv-btn-secondary py-2 px-4 text-[13px] disabled:opacity-50"
           >
@@ -448,13 +565,27 @@ export default function ScriptStudio() {
                         </span>
                         {ep.title}
                       </span>
-                      {ep.status === "approved" && (
+                      {streamingEpNumber === ep.number ? (
+                        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold bg-[#7c3aed]/20 border border-[#8b5cf6]/50 text-[#c4b5fd] shrink-0">
+                          <span className="w-1.5 h-1.5 rounded-full bg-[#a78bfa] animate-pulse" />
+                          {streamTotalScenes > 0
+                            ? `${streamScenesDone}/${streamTotalScenes}`
+                            : "..."}
+                        </span>
+                      ) : ep.status === "approved" ? (
                         <IconCheckCircle className="w-3.5 h-3.5 text-[#34d399] shrink-0" />
-                      )}
+                      ) : null}
                     </div>
                     <div className="text-[11.5px] text-[#71717a] mt-1 pl-6">
-                      {ep.scenes.length}{" "}
-                      {ep.scenes.length === 1 ? "scene" : "scenes"}
+                      {streamingEpNumber === ep.number
+                        ? `Loading · ${formatMmSs(streamAccumulatedSec)} / ${formatMmSs(streamTargetSec)}`
+                        : ep.scenes.length > 0
+                          ? `${ep.scenes.length} ${ep.scenes.length === 1 ? "scene" : "scenes"}${
+                              (ep.estimatedDurationSeconds ?? 0) > 0
+                                ? ` · ${formatMmSs(ep.estimatedDurationSeconds ?? 0)}`
+                                : ""
+                            }`
+                          : "Not generated"}
                     </div>
                   </button>
                 );
@@ -637,22 +768,74 @@ export default function ScriptStudio() {
             </section>
           )}
 
-          {activeTool === "continuity" && !activeScene && (
+          {activeTool === "continuity" && streamingEpNumber === activeEpisode.number && (
+            <section className="rounded-xl border border-[#4c3a7a] bg-[#171324] px-4 py-3.5 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#a78bfa] animate-pulse shrink-0" />
+                  <span className="text-[12.5px] font-medium text-[#e9d5ff] truncate">
+                    {streamPhaseMessage || "Streaming scenes..."}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <span className="text-[11px] font-mono text-[#c4b5fd]">
+                    {streamTotalScenes > 0
+                      ? `${streamScenesDone}/${streamTotalScenes} scenes`
+                      : "Planning"}
+                    {streamTargetSec > 0
+                      ? ` · ${formatMmSs(streamAccumulatedSec)} / ${formatMmSs(streamTargetSec)}`
+                      : ""}
+                    {streamDialogueWords > 0 ? ` · ${streamDialogueWords} dl words` : ""}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCancelStream}
+                    className="text-[11px] font-medium text-[#fca5a5] hover:text-white cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-[#2b2342] overflow-hidden">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#7c3aed] to-[#60a5fa] transition-all duration-500"
+                  style={{
+                    width:
+                      streamTotalScenes > 0
+                        ? `${Math.max(6, Math.round((streamScenesDone / streamTotalScenes) * 100))}%`
+                        : "8%",
+                  }}
+                />
+              </div>
+            </section>
+          )}
+
+          {activeTool === "continuity" &&
+            !activeScene &&
+            streamingEpNumber !== activeEpisode.number && (
             <section className="sv-card p-8 text-center space-y-4">
               <p className="sv-eyebrow text-[10.5px]">
-                EPISODE {pad2(activeEpisode.number)} · {activeEpisode.title}
+                {isSingleStory
+                  ? activeEpisode.title
+                  : `EPISODE ${pad2(activeEpisode.number)} · ${activeEpisode.title}`}
               </p>
               <h2 className="font-editorial text-2xl text-white">
                 {activeProject.outline.approved
-                  ? `Ready to draft Episode ${pad2(activeEpisode.number)}`
+                  ? isSingleStory
+                    ? "Ready to stream your story draft"
+                    : `Ready to draft Episode ${pad2(activeEpisode.number)}`
                   : "Approve the outline first"}
               </h2>
               <p className="text-[13.5px] text-[#a1a1aa] max-w-md mx-auto leading-relaxed">
                 {!activeProject.outline.approved
-                  ? "Review Synopsis, Main plot & subplots, and Character arcs, then click Approve outline to unlock script draft generation."
+                  ? "Review Synopsis, Main plot & subplots, and Character arcs, then click Approve outline to unlock scene-by-scene draft streaming."
                   : !prevReady && prevEpisode
                     ? `Generate Episode ${pad2(prevEpisode.number)} first so continuity rolls cleanly into Episode ${pad2(activeEpisode.number)}.`
-                    : "Generate scenes, dialogue, and a rolling continuity state snapshot with Gemini AI."}
+                    : `Target length: ${formatMmSs(
+                        activeEpisode.targetDurationSeconds ??
+                          activeProject.targetDurationSeconds ??
+                          180,
+                      )}. Scenes stream in parts one by one via SSE so pacing matches your selected duration.`}
               </p>
               <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
                 {!activeProject.outline.approved ? (
@@ -671,8 +854,8 @@ export default function ScriptStudio() {
                     onClick={() => void handleGenerateEpisodeDraft(activeEpisode.number)}
                     className="sv-btn-primary px-5 py-2.5 text-sm disabled:opacity-50"
                   >
-                    {busyAction === `gen-ep-${activeEpisode.number}`
-                      ? "Generating draft..."
+                    {isSingleStory
+                      ? "Generate story draft (SSE)"
                       : `Generate Episode ${pad2(activeEpisode.number)} draft`}
                   </button>
                 )}
@@ -686,6 +869,20 @@ export default function ScriptStudio() {
               </div>
             </section>
           )}
+
+          {activeTool === "continuity" &&
+            !activeScene &&
+            streamingEpNumber === activeEpisode.number && (
+              <section className="sv-card p-6 space-y-3 animate-pulse">
+                <div className="h-3 w-40 rounded bg-[#2a243d]" />
+                <div className="h-4 w-full rounded bg-[#23232e]" />
+                <div className="h-4 w-5/6 rounded bg-[#23232e]" />
+                <div className="h-4 w-2/3 rounded bg-[#23232e]" />
+                <p className="text-[12px] text-[#a78bfa] pt-2">
+                  Preparing beat sheet and waiting for Scene 01...
+                </p>
+              </section>
+            )}
 
           {activeTool === "continuity" && activeScene && (
             <>
